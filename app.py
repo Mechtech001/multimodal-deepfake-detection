@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from src.config import CHECKPOINTS_DIR
+from src.config import CHECKPOINTS_DIR, V1_BACKUP_DIR, V2_CHECKPOINTS_DIR
 from src.predict import DeepfakePredictor
 
 st.set_page_config(
@@ -22,15 +22,17 @@ st.set_page_config(
 
 st.title("Multimodal Deepfake Detection (Audio + Video)")
 st.caption(
-    "IIIT Ranchi Minor Project • EfficientNet-B0 (frozen visual branch) + 3-Block Log-Mel CNN • "
+    "IIIT Ranchi Minor Project • EfficientNet-B0 (V1 ImageNet / V2 FF++ C23) + 3-Block Log-Mel CNN • "
     "Dual Heads: Real/Fake & Modality Category (RVRA / FVRA / RVFA / FVFA)"
 )
 
 
 def _discover_checkpoints() -> List[str]:
-    if not CHECKPOINTS_DIR.is_dir():
-        return []
-    return sorted(str(p) for p in CHECKPOINTS_DIR.rglob("*.pt"))
+    found: List[Path] = []
+    for root in (V2_CHECKPOINTS_DIR, CHECKPOINTS_DIR, V1_BACKUP_DIR / "checkpoints"):
+        if root.is_dir():
+            found.extend(sorted(root.rglob("*.pt")))
+    return [str(p) for p in found]
 
 
 @st.cache_resource(show_spinner="Loading checkpoint and visual backbone...")
@@ -84,7 +86,9 @@ else:
     try:
         predictor = _load_predictor(str(ckpt_path.resolve()), device_choice)
         st.sidebar.success(
-            f"Loaded `{predictor.modality}` checkpoint\n\n"
+            f"Loaded `{predictor.modality}` checkpoint (v`{predictor.format_version}`)\n\n"
+            f"Visual backend: `{predictor.visual_backend}`\n\n"
+            f"Norm mean/std: `{predictor.preprocessing_config.mean}` / `{predictor.preprocessing_config.std}`\n\n"
             f"Best epoch: `{predictor.best_epoch}` • Device: `{predictor.device}`"
         )
     except Exception as exc:

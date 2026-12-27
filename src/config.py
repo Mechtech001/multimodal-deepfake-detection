@@ -6,15 +6,67 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
-# Repository paths
+# Repository paths (V1 preserved; V2 writes to outputs_v2/)
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = REPO_ROOT / "data"
 OUTPUTS_DIR = REPO_ROOT / "outputs"
 CACHE_DIR = OUTPUTS_DIR / "cache"
 CHECKPOINTS_DIR = OUTPUTS_DIR / "checkpoints"
 RESULTS_DIR = OUTPUTS_DIR / "results"
+
+V1_BACKUP_DIR = REPO_ROOT / "outputs_v1"
+V2_OUTPUTS_DIR = REPO_ROOT / "outputs_v2"
+V2_CACHE_DIR = V2_OUTPUTS_DIR / "cache"
+V2_CHECKPOINTS_DIR = V2_OUTPUTS_DIR / "checkpoints"
+V2_RESULTS_DIR = V2_OUTPUTS_DIR / "results"
+V2_AUDIO_DATA_DIR = DATA_DIR / "deepsafe_audio"
+V2_AUDIO_PRETRAIN_DIR = V2_OUTPUTS_DIR / "audio_pretrain"
+
+# Visual encoder backends
+VISUAL_BACKEND_TIMM = "timm_imagenet"
+VISUAL_BACKEND_FFPP = "torchvision_ffpp_c23"
+
+# Verified Hugging Face FF++ C23 EfficientNet-B0 checkpoint (torchvision architecture)
+FFPP_VISUAL_REPO = "Xicor9/efficientnet-b0-ffpp-c23"
+FFPP_VISUAL_FILENAME = "efficientnet_b0_ffpp_c23.pth"
+FFPP_VISUAL_REVISION = "21aebf2d1c8a7ba85eb61734884c50c877c38ea3"
+FFPP_VISUAL_LICENSE_NOTE = (
+    "Xicor9/efficientnet-b0-ffpp-c23 carries YAML tag license:mit; README prose specifies "
+    "strictly research and educational use only under upstream FaceForensics++ dataset terms."
+)
+# Verified from Xicor9 README: Resize((224,224)) + ToTensor() -> [0.0, 1.0] (NO ImageNet mean/std)
+FFPP_VISUAL_MEAN: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+FFPP_VISUAL_STD: Tuple[float, float, float] = (1.0, 1.0, 1.0)
+
+# Audio pretraining sources from siddharthksah/DeepSafe-benchmark
+# SINGLE-SOURCE (ASVspoof 2019 LA only, ODC-By) by default to eliminate dataset-source
+# shortcut leakage (mixing LibriSpeech/LJSpeech/VCTK real speech with ASVspoof-only fake
+# speech lets the CNN classify recording conditions instead of deepfake artifacts).
+# Format: folder -> (binary_label, max_samples, source_name, license_name)
+DEEPSAFE_AUDIO_REAL_SOURCES: Dict[str, Tuple[int, int, str, str]] = {
+    "audio/real/asvspoof": (0, 167, "ASVspoof 2019 LA (real)", "ODC-By"),
+}
+
+# 19 ASVspoof 2019 LA spoofing attack types (A01-A19), ODC-By license -> 167 total
+# Balanced 1:1 with the 167 genuine ASVspoof 2019 LA clips available in DeepSafe-benchmark.
+DEEPSAFE_AUDIO_FAKE_SOURCES: Dict[str, Tuple[int, int, str, str]] = {
+    f"audio/fake/asvspoof_A{i:02d}": (
+        1,
+        9 if i <= 15 else 8,
+        f"ASVspoof 2019 LA (A{i:02d})",
+        "ODC-By",
+    )
+    for i in range(1, 20)
+}
+
+# Optional extra real sources (NOT used by default — opt-in only with leakage warning)
+DEEPSAFE_AUDIO_OPTIONAL_EXTRA_REAL_SOURCES: Dict[str, Tuple[int, int, str, str]] = {
+    "audio/real/librispeech": (0, 100, "LibriSpeech", "CC BY 4.0"),
+    "audio/real/ljspeech": (0, 67, "LJSpeech", "Public Domain"),
+    "audio/real/vctk": (0, 66, "VCTK", "CC BY 4.0"),
+}
 
 # Hugging Face dataset configuration
 HF_DATASET_REPO = "siddharthksah/DeepSafe-benchmark"
@@ -121,6 +173,8 @@ LABEL_MAPPING = {
 class PreprocessingConfig:
     """Serializable preprocessing specification stored in caches and checkpoints."""
 
+    visual_backend: str = VISUAL_BACKEND_TIMM
+    visual_weights_id: str = "imagenet"
     timm_model_name: str = DEFAULT_TIMM_MODEL
     img_size: int = IMG_SIZE
     frames_per_clip: int = FRAMES_PER_CLIP
@@ -163,4 +217,26 @@ class PreprocessingConfig:
     def fingerprint(self) -> str:
         payload = json.dumps(self.to_dict(), sort_keys=True).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()[:12]
+
+
+def get_v2_preprocessing_config(
+    window_mode: str = "multi",
+    window_stride_sec: float = AUDIO_WINDOW_SEC,
+    max_windows: int = 8,
+    face_detector: str = "haar_frontal",
+    visual_weights_id: Optional[str] = None,
+) -> PreprocessingConfig:
+    """Return V2 preprocessing config matched to Xicor9/efficientnet-b0-ffpp-c23 ([0, 1] RGB)."""
+    weights_id = visual_weights_id or f"{FFPP_VISUAL_REPO}@{FFPP_VISUAL_REVISION[:8]}"
+    return PreprocessingConfig(
+        visual_backend=VISUAL_BACKEND_FFPP,
+        visual_weights_id=weights_id,
+        timm_model_name=DEFAULT_TIMM_MODEL,
+        mean=FFPP_VISUAL_MEAN,
+        std=FFPP_VISUAL_STD,
+        face_detector=face_detector,
+        window_mode=window_mode,
+        window_stride_sec=window_stride_sec,
+        max_windows=max_windows,
+    )
 

@@ -5,6 +5,8 @@ __pycache__/
 .pytest_cache/
 data/
 outputs/
+outputs_v1/
+outputs_v2/
 cache/
 checkpoints/
 results/

@@ -23,9 +23,15 @@ import torch
 
 from src.config import (
     CACHE_DIR,
+    FFPP_VISUAL_MEAN,
+    FFPP_VISUAL_REPO,
+    FFPP_VISUAL_REVISION,
+    FFPP_VISUAL_STD,
     IMAGENET_MEAN,
     IMAGENET_STD,
     PreprocessingConfig,
+    VISUAL_BACKEND_FFPP,
+    VISUAL_BACKEND_TIMM,
     VISUAL_FEAT_DIM,
 )
 from src.download_dataset import find_ffmpeg_binary, find_ffprobe_binary, probe_media_streams
@@ -625,15 +631,23 @@ def build_frozen_visual_encoder(
     model_name: str,
     device: torch.device,
     pretrained: bool = True,
-) -> torch.nn.Module:
-    """Create frozen timm EfficientNet-B0 visual feature extractor."""
-    import timm
+    visual_backend: str = VISUAL_BACKEND_TIMM,
+    ffpp_weights_path: Optional[str | Path] = None,
+) -> Tuple[torch.nn.Module, Optional[str]]:
+    """Create frozen visual feature extractor matching `visual_backend`.
 
-    encoder = timm.create_model(model_name, pretrained=pretrained, num_classes=0)
-    encoder.eval()
-    for p in encoder.parameters():
-        p.requires_grad = False
-    return encoder.to(device)
+    Returns ``(encoder, weights_sha256)``. Never silently falls back to random weights.
+    """
+    from src.model import build_visual_backbone
+
+    encoder, sha256 = build_visual_backbone(
+        visual_backend=visual_backend,
+        visual_model_name=model_name,
+        pretrained_visual=pretrained,
+        freeze_visual=True,
+        ffpp_weights_path=ffpp_weights_path,
+    )
+    return encoder.to(device), sha256
 
 
 @torch.no_grad()
@@ -674,21 +688,39 @@ def cache_from_manifest(
     overwrite: bool = False,
     pretrained_visual: bool = True,
     max_samples: Optional[int] = None,
+    ffpp_weights_path: Optional[str | Path] = None,
 ) -> Dict[str, object]:
     """Preprocess and cache per-window visual features + spectrograms per video.
 
-    Each video produces one ``<sample_id>.npz`` file; video-level labels are never
-    duplicated onto individual windows. No cross-sample fitting is performed.
+    Cache fingerprint accounts for `visual_backend`, `visual_weights_id`, normalization,
+    and windowing parameters so V1 and V2 caches can never collide.
     """
     from src.data_loader import load_manifest
 
     t0 = time.time()
     cfg = config or PreprocessingConfig()
-    mean, std = resolve_timm_normalization(cfg.timm_model_name)
-    cfg.mean = mean
-    cfg.std = std
+    if cfg.visual_backend == VISUAL_BACKEND_FFPP:
+        # Verified Xicor9 FF++ C23 preprocessing: Resize(224,224) + ToTensor() -> [0, 1]
+        cfg.mean = FFPP_VISUAL_MEAN
+        cfg.std = FFPP_VISUAL_STD
+        if cfg.visual_weights_id == "imagenet":
+            cfg.visual_weights_id = f"{FFPP_VISUAL_REPO}@{FFPP_VISUAL_REVISION[:8]}"
+    else:
+        mean, std = resolve_timm_normalization(cfg.timm_model_name)
+        cfg.mean = mean
+        cfg.std = std
 
     dev = torch.device(device if device else ("cuda" if torch.cuda.is_available() else "cpu"))
+    visual_encoder, visual_weights_sha = build_frozen_visual_encoder(
+        cfg.timm_model_name,
+        device=dev,
+        pretrained=pretrained_visual,
+        visual_backend=cfg.visual_backend,
+        ffpp_weights_path=ffpp_weights_path,
+    )
+    if visual_weights_sha:
+        cfg.visual_weights_id = f"{cfg.visual_backend}:{visual_weights_sha[:12]}"
+
     out_dir = get_cache_subdir(cache_root, cfg)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -699,6 +731,11 @@ def cache_from_manifest(
                 "cache_format": "multi_window_v2",
                 "config": cfg.to_dict(),
                 "fingerprint": cfg.fingerprint(),
+                "visual_backend": cfg.visual_backend,
+                "visual_weights_id": cfg.visual_weights_id,
+                "visual_weights_sha256": visual_weights_sha,
+                "normalization_mean": list(cfg.mean),
+                "normalization_std": list(cfg.std),
                 "visual_feat_dim": VISUAL_FEAT_DIM,
                 "pretrained_visual": pretrained_visual,
                 "created_at_epoch": time.time(),
@@ -712,10 +749,6 @@ def cache_from_manifest(
     rows = df.to_dict(orient="records")
     if max_samples is not None and max_samples > 0:
         rows = rows[:max_samples]
-
-    visual_encoder = build_frozen_visual_encoder(
-        cfg.timm_model_name, device=dev, pretrained=pretrained_visual
-    )
 
     cached_count = 0
     skipped_existing = 0
@@ -766,6 +799,11 @@ def cache_from_manifest(
         "cache_format": "multi_window_v2",
         "cache_dir": str(out_dir.resolve()),
         "fingerprint": cfg.fingerprint(),
+        "visual_backend": cfg.visual_backend,
+        "visual_weights_id": cfg.visual_weights_id,
+        "visual_weights_sha256": visual_weights_sha,
+        "normalization_mean": list(cfg.mean),
+        "normalization_std": list(cfg.std),
         "window_mode": cfg.window_mode,
         "window_stride_sec": cfg.window_stride_sec,
         "max_windows": cfg.max_windows,
@@ -800,13 +838,21 @@ def main() -> None:
     parser.add_argument("--window-mode", choices=("multi", "center", "start"), default="multi")
     parser.add_argument("--window-stride-sec", type=float, default=3.0)
     parser.add_argument("--max-windows", type=int, default=8)
+    parser.add_argument("--visual-backend", choices=(VISUAL_BACKEND_TIMM, VISUAL_BACKEND_FFPP), default=VISUAL_BACKEND_TIMM)
+    parser.add_argument("--ffpp-weights-path", type=Path, default=None)
     parser.add_argument("--face-detector", choices=("haar_frontal", "none"), default="haar_frontal")
     parser.add_argument("--overwrite", action="store_true")
-    parser.add_argument("--no-pretrained", action="store_true", help="Skip downloading ImageNet weights (tests only).")
+    parser.add_argument("--no-pretrained", action="store_true", help="Skip downloading weights (offline tests only).")
     parser.add_argument("--max-samples", type=int, default=None)
     args = parser.parse_args()
 
     cfg = PreprocessingConfig(
+        visual_backend=args.visual_backend,
+        visual_weights_id=(
+            f"{FFPP_VISUAL_REPO}@{FFPP_VISUAL_REVISION[:8]}"
+            if args.visual_backend == VISUAL_BACKEND_FFPP
+            else "imagenet"
+        ),
         window_mode=args.window_mode,
         window_stride_sec=args.window_stride_sec,
         max_windows=args.max_windows,
@@ -821,6 +867,7 @@ def main() -> None:
         overwrite=args.overwrite,
         pretrained_visual=not args.no_pretrained,
         max_samples=args.max_samples,
+        ffpp_weights_path=args.ffpp_weights_path,
     )
 
 

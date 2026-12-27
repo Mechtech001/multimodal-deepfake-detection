@@ -1,20 +1,181 @@
-"""Two-branch audio-visual deepfake detector and unimodal baselines with video-level window aggregation."""
+"""Two-branch audio-visual deepfake detector and unimodal baselines.
+
+Visual encoder backends (both output 1280-dim pooled features):
+  - V1 (`timm_imagenet`): `timm.create_model("efficientnet_b0", pretrained=True, num_classes=0)`
+    with ImageNet mean/std normalization.
+  - V2 (`torchvision_ffpp_c23`): `torchvision.models.efficientnet_b0` loaded STRICTLY from
+    `Xicor9/efficientnet-b0-ffpp-c23` (`efficientnet_b0_ffpp_c23.pth`, 2-class FF++ C23
+    checkpoint), then `classifier` replaced by `nn.Identity()` to retain 1280-dim features.
+    Requires `[0.0, 1.0]` RGB input (`ToTensor()`, NO ImageNet mean/std).
+
+Implementation note: V1 checkpoints store `timm` visual keys (`visual.blocks.*`) when saved
+with backbone included; V2 checkpoints store `torchvision` visual keys (`visual.features.*`).
+Both are distinguished via `visual_backend` saved inside checkpoint metadata, and cached-feature
+checkpoints always rebuild the exact matching frozen encoder at inference time.
+"""
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
 from typing import Optional, Tuple
 
 import timm
 import torch
 import torch.nn as nn
+from torchvision import models as tv_models
 
 from src.config import (
     AUDIO_FEAT_DIM,
     DEFAULT_TIMM_MODEL,
     DROPOUT,
+    FFPP_VISUAL_FILENAME,
+    FFPP_VISUAL_REPO,
+    FFPP_VISUAL_REVISION,
     FUSED_DIM,
+    VISUAL_BACKEND_FFPP,
+    VISUAL_BACKEND_TIMM,
     VISUAL_FEAT_DIM,
 )
+
+
+def _sha256_file(path: Path, chunk_size: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def resolve_ffpp_weights_path(
+    weights_path: Optional[str | Path] = None,
+    repo_id: str = FFPP_VISUAL_REPO,
+    filename: str = FFPP_VISUAL_FILENAME,
+    revision: Optional[str] = FFPP_VISUAL_REVISION,
+) -> Path:
+    """Locate local FF++ C23 checkpoint or download it from Hugging Face; fail loudly on error."""
+    if weights_path is not None:
+        p = Path(weights_path)
+        if not p.is_file():
+            raise FileNotFoundError(
+                f"FF++ C23 visual checkpoint not found at {p}. "
+                "Refusing to fall back to randomly initialized weights."
+            )
+        return p
+
+    try:
+        from huggingface_hub import hf_hub_download
+
+        downloaded = hf_hub_download(
+            repo_id=repo_id,
+            filename=filename,
+            revision=revision,
+        )
+        return Path(downloaded)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to download {repo_id}/{filename} (revision={revision}): {exc}. "
+            "Refusing to fall back to randomly initialized weights."
+        ) from exc
+
+
+def load_ffpp_visual_encoder(
+    weights_path: Optional[str | Path] = None,
+    repo_id: str = FFPP_VISUAL_REPO,
+    filename: str = FFPP_VISUAL_FILENAME,
+    revision: Optional[str] = FFPP_VISUAL_REVISION,
+    freeze: bool = True,
+) -> Tuple[nn.Module, str]:
+    """Load Xicor9/efficientnet-b0-ffpp-c23 into torchvision EfficientNet-B0 and strip classifier.
+
+    Returns ``(encoder_module, weights_sha256)``. Raises on any missing/mismatched weights.
+    """
+    resolved = resolve_ffpp_weights_path(
+        weights_path=weights_path, repo_id=repo_id, filename=filename, revision=revision
+    )
+    sha256 = _sha256_file(resolved)
+    try:
+        state_dict = torch.load(resolved, map_location="cpu", weights_only=True)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to load FF++ C23 weights from {resolved}: {exc}. "
+            "Refusing to fall back to randomly initialized weights."
+        ) from exc
+
+    if not isinstance(state_dict, dict):
+        raise RuntimeError(
+            f"Unexpected checkpoint format in {resolved}: expected state_dict mapping, got {type(state_dict)}."
+        )
+
+    cls_w = state_dict.get("classifier.1.weight")
+    if cls_w is None or tuple(cls_w.shape) != (2, VISUAL_FEAT_DIM):
+        raise RuntimeError(
+            f"Unexpected FF++ C23 classifier head shape in {resolved}: "
+            f"{None if cls_w is None else tuple(cls_w.shape)} (expected (2, {VISUAL_FEAT_DIM}))."
+        )
+
+    model = tv_models.efficientnet_b0(weights=None)
+    model.classifier[1] = nn.Linear(model.classifier[1].in_features, 2)
+    try:
+        model.load_state_dict(state_dict, strict=True)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Strict state_dict load failed for FF++ C23 checkpoint {resolved}: {exc}."
+        ) from exc
+
+    # Remove 2-class head while preserving 1280-dim pooled representation
+    model.classifier = nn.Identity()
+    setattr(model, "weights_sha256", sha256)
+    setattr(model, "weights_path", str(resolved))
+    if freeze:
+        for param in model.parameters():
+            param.requires_grad = False
+        model.eval()
+    return model, sha256
+
+
+def build_visual_backbone(
+    visual_backend: str = VISUAL_BACKEND_TIMM,
+    visual_model_name: str = DEFAULT_TIMM_MODEL,
+    pretrained_visual: bool = True,
+    freeze_visual: bool = True,
+    ffpp_weights_path: Optional[str | Path] = None,
+) -> Tuple[nn.Module, Optional[str]]:
+    """Build the exact visual encoder matching `visual_backend`.
+
+    Never silently falls back to randomly initialized weights when `pretrained_visual=True`.
+    """
+    if visual_backend == VISUAL_BACKEND_TIMM:
+        backbone = timm.create_model(
+            visual_model_name, pretrained=pretrained_visual, num_classes=0
+        )
+        if freeze_visual:
+            for param in backbone.parameters():
+                param.requires_grad = False
+            backbone.eval()
+        return backbone, None
+
+    if visual_backend == VISUAL_BACKEND_FFPP:
+        if not pretrained_visual:
+            # Explicit opt-out permitted ONLY for offline unit tests
+            backbone = tv_models.efficientnet_b0(weights=None)
+            backbone.classifier = nn.Identity()
+            if freeze_visual:
+                for param in backbone.parameters():
+                    param.requires_grad = False
+                backbone.eval()
+            return backbone, None
+        return load_ffpp_visual_encoder(
+            weights_path=ffpp_weights_path, freeze=freeze_visual
+        )
+
+    raise ValueError(
+        f"Unknown visual_backend {visual_backend!r}. "
+        f"Expected {VISUAL_BACKEND_TIMM!r} or {VISUAL_BACKEND_FFPP!r}."
+    )
 
 
 def aggregate_window_features(
@@ -41,7 +202,6 @@ def aggregate_window_features(
     if mode == "max":
         masked = feats.masked_fill(~mask.unsqueeze(-1), float("-inf"))
         out = masked.max(dim=1).values
-        # Guard against hypothetical all-False row
         all_false = ~mask.any(dim=1)
         if all_false.any():
             out[all_false] = 0.0
@@ -104,51 +264,89 @@ class AudioBranch(nn.Module):
         valid_idx = torch.nonzero(flat_mask, as_tuple=False).squeeze(-1)
         flat_out = torch.zeros(b * w, out_dim, device=specs.device, dtype=specs.dtype)
         if valid_idx.numel() > 0:
-            # Skip padding windows so BatchNorm2d stats are unaffected by zero-padding
             valid_emb = self.forward(flat_specs.index_select(0, valid_idx))
             flat_out = flat_out.to(dtype=valid_emb.dtype)
             flat_out.index_copy_(0, valid_idx, valid_emb)
         return aggregate_window_features(flat_out.view(b, w, out_dim), window_mask, mode=window_agg)
 
 
+def load_pretrained_audio_branch(
+    audio_branch: AudioBranch,
+    weights_path: str | Path,
+) -> str:
+    """Strictly load pretrained 3-block AudioBranch weights and return SHA-256 hex digest."""
+    path = Path(weights_path)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Pretrained audio checkpoint not found at {path}. "
+            "Refusing to fall back to randomly initialized audio weights."
+        )
+    sha256 = _sha256_file(path)
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    if not isinstance(ckpt, dict):
+        raise ValueError(f"Invalid pretrained audio checkpoint {path}: expected dict.")
+    state = ckpt.get("audio_branch_state_dict")
+    if state is None:
+        raise ValueError(
+            f"Invalid pretrained audio checkpoint {path}: missing 'audio_branch_state_dict'."
+        )
+    try:
+        audio_branch.load_state_dict(state, strict=True)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Strict state_dict load failed for pretrained AudioBranch {path}: {exc}"
+        ) from exc
+    return sha256
+
+
 class MultimodalDetector(nn.Module):
     """EfficientNet-B0 visual branch + 3-block audio CNN, late fusion, dual heads.
 
-    Supports both single-window and synchronized multi-window video-level aggregation:
-      - Cached single-window: `(B, 1280)` + `(B, 1, 128, T)`
-      - Cached multi-window:  `(B, W, 1280)` + `(B, W, 1, 128, T)` + `window_mask (B, W)`
-      - Raw single-window:    `(B, T, 3, H, W)` + `(B, 1, 128, T)`
-      - Raw multi-window:     `(B, W, T, 3, H, W)` + `(B, W, 1, 128, T)` + `window_mask (B, W)`
+    Supports both V1 (`timm_imagenet`) and V2 (`torchvision_ffpp_c23`) visual encoders,
+    optional pretrained `AudioBranch`, and synchronized multi-window video-level aggregation.
     """
 
     def __init__(
         self,
         out_dim: int = FUSED_DIM,
         visual_model_name: str = DEFAULT_TIMM_MODEL,
+        visual_backend: str = VISUAL_BACKEND_TIMM,
         pretrained_visual: bool = True,
         freeze_visual: bool = True,
         dropout: float = DROPOUT,
         visual_dim: int = VISUAL_FEAT_DIM,
         audio_dim: int = AUDIO_FEAT_DIM,
         include_visual_backbone: bool = True,
+        ffpp_weights_path: Optional[str | Path] = None,
+        pretrained_audio_path: Optional[str | Path] = None,
     ) -> None:
         super().__init__()
         self.visual_dim = visual_dim
         self.audio_dim = audio_dim
         self.out_dim = out_dim
         self.visual_model_name = visual_model_name
+        self.visual_backend = visual_backend
         self.include_visual_backbone = include_visual_backbone
+        self.visual_weights_sha256: Optional[str] = None
+        self.pretrained_audio_sha256: Optional[str] = None
 
         if include_visual_backbone:
-            self.visual = timm.create_model(
-                visual_model_name, pretrained=pretrained_visual, num_classes=0
+            self.visual, self.visual_weights_sha256 = build_visual_backbone(
+                visual_backend=visual_backend,
+                visual_model_name=visual_model_name,
+                pretrained_visual=pretrained_visual,
+                freeze_visual=freeze_visual,
+                ffpp_weights_path=ffpp_weights_path,
             )
-            if freeze_visual:
-                self.freeze_visual_backbone()
         else:
             self.visual = None
 
         self.audio = AudioBranch(out_dim=audio_dim)
+        if pretrained_audio_path is not None:
+            self.pretrained_audio_sha256 = load_pretrained_audio_branch(
+                self.audio, pretrained_audio_path
+            )
+
         self.fuse = nn.Sequential(
             nn.Linear(visual_dim + audio_dim, out_dim),
             nn.ReLU(inplace=True),
@@ -194,7 +392,6 @@ class MultimodalDetector(nn.Module):
             raise RuntimeError("Visual backbone not loaded; pass cached (B, [W,] 1280) features.")
 
         if visual_input.dim() == 6:
-            # (B, W, T, C, H, W) -> encode valid windows only -> mean-pool T -> aggregate W
             b, w, t, c, h, width = visual_input.shape
             flat_wins = visual_input.reshape(b * w, t, c, h, width)
             if window_mask is None:
@@ -248,26 +445,30 @@ class VisualOnlyDetector(nn.Module):
         self,
         out_dim: int = FUSED_DIM,
         visual_model_name: str = DEFAULT_TIMM_MODEL,
+        visual_backend: str = VISUAL_BACKEND_TIMM,
         pretrained_visual: bool = True,
         freeze_visual: bool = True,
         dropout: float = DROPOUT,
         visual_dim: int = VISUAL_FEAT_DIM,
         include_visual_backbone: bool = True,
+        ffpp_weights_path: Optional[str | Path] = None,
     ) -> None:
         super().__init__()
         self.visual_dim = visual_dim
         self.out_dim = out_dim
         self.visual_model_name = visual_model_name
+        self.visual_backend = visual_backend
         self.include_visual_backbone = include_visual_backbone
+        self.visual_weights_sha256: Optional[str] = None
 
         if include_visual_backbone:
-            self.visual = timm.create_model(
-                visual_model_name, pretrained=pretrained_visual, num_classes=0
+            self.visual, self.visual_weights_sha256 = build_visual_backbone(
+                visual_backend=visual_backend,
+                visual_model_name=visual_model_name,
+                pretrained_visual=pretrained_visual,
+                freeze_visual=freeze_visual,
+                ffpp_weights_path=ffpp_weights_path,
             )
-            if freeze_visual:
-                for param in self.visual.parameters():
-                    param.requires_grad = False
-                self.visual.eval()
         else:
             self.visual = None
 
@@ -334,11 +535,17 @@ class AudioOnlyDetector(nn.Module):
         out_dim: int = FUSED_DIM,
         audio_dim: int = AUDIO_FEAT_DIM,
         dropout: float = DROPOUT,
+        pretrained_audio_path: Optional[str | Path] = None,
     ) -> None:
         super().__init__()
         self.audio_dim = audio_dim
         self.out_dim = out_dim
+        self.pretrained_audio_sha256: Optional[str] = None
         self.audio = AudioBranch(out_dim=audio_dim)
+        if pretrained_audio_path is not None:
+            self.pretrained_audio_sha256 = load_pretrained_audio_branch(
+                self.audio, pretrained_audio_path
+            )
         self.proj = nn.Sequential(
             nn.Linear(audio_dim, out_dim),
             nn.ReLU(inplace=True),
@@ -365,32 +572,44 @@ def build_model(
     modality: str,
     out_dim: int = FUSED_DIM,
     visual_model_name: str = DEFAULT_TIMM_MODEL,
+    visual_backend: str = VISUAL_BACKEND_TIMM,
     pretrained_visual: bool = True,
     freeze_visual: bool = True,
     dropout: float = DROPOUT,
     include_visual_backbone: bool = True,
+    ffpp_weights_path: Optional[str | Path] = None,
+    pretrained_audio_path: Optional[str | Path] = None,
 ) -> nn.Module:
     """Factory for multimodal, visual-only, and audio-only detectors."""
     if modality == "multimodal":
         return MultimodalDetector(
             out_dim=out_dim,
             visual_model_name=visual_model_name,
+            visual_backend=visual_backend,
             pretrained_visual=pretrained_visual,
             freeze_visual=freeze_visual,
             dropout=dropout,
             include_visual_backbone=include_visual_backbone,
+            ffpp_weights_path=ffpp_weights_path,
+            pretrained_audio_path=pretrained_audio_path,
         )
     if modality == "visual":
         return VisualOnlyDetector(
             out_dim=out_dim,
             visual_model_name=visual_model_name,
+            visual_backend=visual_backend,
             pretrained_visual=pretrained_visual,
             freeze_visual=freeze_visual,
             dropout=dropout,
             include_visual_backbone=include_visual_backbone,
+            ffpp_weights_path=ffpp_weights_path,
         )
     if modality == "audio":
-        return AudioOnlyDetector(out_dim=out_dim, dropout=dropout)
+        return AudioOnlyDetector(
+            out_dim=out_dim,
+            dropout=dropout,
+            pretrained_audio_path=pretrained_audio_path,
+        )
     raise ValueError(f"Unknown modality {modality!r}. Expected 'multimodal', 'visual', or 'audio'.")
 
 

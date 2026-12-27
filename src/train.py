@@ -26,9 +26,13 @@ from src.config import (
     DATA_DIR,
     DEFAULT_TIMM_MODEL,
     DROPOUT,
+    FFPP_VISUAL_REPO,
+    FFPP_VISUAL_REVISION,
     FUSED_DIM,
     LABEL_MAPPING,
     PreprocessingConfig,
+    VISUAL_BACKEND_FFPP,
+    VISUAL_BACKEND_TIMM,
 )
 from src.data_loader import (
     CachedMultimodalDataset,
@@ -168,13 +172,13 @@ def run_epoch(
     }
 
 
-def _resolve_cache_config(cache_dir: Path) -> PreprocessingConfig:
+def _resolve_cache_meta(cache_dir: Path) -> Tuple[PreprocessingConfig, Dict]:
     meta_path = cache_dir / "cache_meta.json"
     if meta_path.is_file():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if "config" in meta:
-            return PreprocessingConfig.from_dict(meta["config"])
-    return PreprocessingConfig()
+        cfg = PreprocessingConfig.from_dict(meta.get("config", {}))
+        return cfg, meta
+    return PreprocessingConfig(), {}
 
 
 def _pick_monitor_score(
@@ -217,6 +221,9 @@ def train_model(
     freeze_visual: bool = True,
     pretrained_visual: bool = True,
     visual_model_name: str = DEFAULT_TIMM_MODEL,
+    visual_backend: Optional[str] = None,
+    ffpp_weights_path: Optional[Path] = None,
+    pretrained_audio_path: Optional[Path] = None,
     ffmpeg_bin: Optional[str] = None,
 ) -> Dict[str, object]:
     """Train a video-level detector with synchronized multi-window feature aggregation."""
@@ -226,14 +233,30 @@ def train_model(
     use_cache = cache_dir is not None
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    cache_meta: Dict = {}
     if use_cache:
         assert cache_dir is not None
-        prep_cfg = _resolve_cache_config(cache_dir)
+        prep_cfg, cache_meta = _resolve_cache_meta(cache_dir)
+        if visual_backend is not None and prep_cfg.visual_backend != visual_backend:
+            raise ValueError(
+                f"Cache visual_backend mismatch: cache {cache_dir} was built with "
+                f"{prep_cfg.visual_backend!r}, but --visual-backend={visual_backend!r} was requested. "
+                "Rebuild the cache for the requested backbone."
+            )
+        resolved_backend = prep_cfg.visual_backend
+        cached_visual_sha = cache_meta.get("visual_weights_sha256")
         train_ds = CachedMultimodalDataset(train_csv, cache_dir)
         val_ds = CachedMultimodalDataset(val_csv, cache_dir)
         include_backbone = False
     else:
-        prep_cfg = PreprocessingConfig(timm_model_name=visual_model_name)
+        resolved_backend = visual_backend or VISUAL_BACKEND_TIMM
+        cached_visual_sha = None
+        if resolved_backend == VISUAL_BACKEND_FFPP:
+            from src.config import get_v2_preprocessing_config
+
+            prep_cfg = get_v2_preprocessing_config()
+        else:
+            prep_cfg = PreprocessingConfig(timm_model_name=visual_model_name)
         train_ds = RawMultimodalDataset(train_csv, config=prep_cfg, ffmpeg_bin=ffmpeg_bin)
         val_ds = RawMultimodalDataset(val_csv, config=prep_cfg, ffmpeg_bin=ffmpeg_bin)
         include_backbone = modality in ("multimodal", "visual")
@@ -276,11 +299,17 @@ def train_model(
         modality=modality,
         out_dim=out_dim,
         visual_model_name=prep_cfg.timm_model_name,
+        visual_backend=resolved_backend,
         pretrained_visual=pretrained_visual,
         freeze_visual=freeze_visual,
         dropout=dropout,
         include_visual_backbone=include_backbone,
+        ffpp_weights_path=ffpp_weights_path,
+        pretrained_audio_path=pretrained_audio_path,
     ).to(dev)
+
+    visual_sha = getattr(model, "visual_weights_sha256", None) or cached_visual_sha
+    audio_sha = getattr(model, "pretrained_audio_sha256", None)
 
     trainable_params, total_params = count_parameters(model)
 
@@ -323,6 +352,11 @@ def train_model(
         "use_cache": use_cache,
         "include_visual_backbone": include_backbone,
         "visual_model_name": prep_cfg.timm_model_name,
+        "visual_backend": resolved_backend,
+        "visual_weights_id": prep_cfg.visual_weights_id,
+        "visual_weights_sha256": visual_sha,
+        "pretrained_audio_path": str(pretrained_audio_path.resolve()) if pretrained_audio_path else None,
+        "pretrained_audio_sha256": audio_sha,
         "freeze_visual": freeze_visual,
         "out_dim": out_dim,
         "dropout": dropout,
@@ -436,8 +470,12 @@ def train_model(
             best_val_metrics = val_metrics
             epochs_no_improve = 0
             checkpoint = {
-                "format_version": "2.0",
+                "format_version": "2.1",
                 "modality": modality,
+                "visual_backend": resolved_backend,
+                "visual_weights_id": prep_cfg.visual_weights_id,
+                "visual_weights_sha256": visual_sha,
+                "pretrained_audio_sha256": audio_sha,
                 "window_agg": window_agg,
                 "state_dict": model.state_dict(),
                 "config": run_config,
@@ -500,6 +538,9 @@ def main() -> None:
     parser.add_argument("--device", default=None)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--unfreeze-visual", action="store_true")
+    parser.add_argument("--visual-backend", choices=(VISUAL_BACKEND_TIMM, VISUAL_BACKEND_FFPP), default=None)
+    parser.add_argument("--ffpp-weights-path", type=Path, default=None)
+    parser.add_argument("--pretrained-audio-path", type=Path, default=None)
     parser.add_argument("--no-pretrained", action="store_true")
     parser.add_argument("--ffmpeg-bin", default=None)
     args = parser.parse_args()
@@ -527,6 +568,9 @@ def main() -> None:
         num_workers=args.num_workers,
         freeze_visual=not args.unfreeze_visual,
         pretrained_visual=not args.no_pretrained,
+        visual_backend=args.visual_backend,
+        ffpp_weights_path=args.ffpp_weights_path,
+        pretrained_audio_path=args.pretrained_audio_path,
         ffmpeg_bin=args.ffmpeg_bin,
     )
 

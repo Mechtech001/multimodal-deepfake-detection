@@ -35,6 +35,7 @@ from src.config import (
     CATEGORY_TO_BINARY,
     DATA_DIR,
     RESULTS_DIR,
+    VISUAL_BACKEND_TIMM,
 )
 from src.data_loader import (
     CachedMultimodalDataset,
@@ -51,6 +52,7 @@ def load_checkpoint_for_eval(
     device: torch.device,
     use_cache: bool,
     pretrained_visual: bool = True,
+    ffpp_weights_path: Optional[Path] = None,
 ) -> Tuple[torch.nn.Module, Dict]:
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
@@ -60,15 +62,26 @@ def load_checkpoint_for_eval(
             raise ValueError(f"Invalid checkpoint {checkpoint_path}: missing required key {key!r}.")
     cfg = ckpt["config"]
     modality = ckpt["modality"]
+    visual_backend = str(
+        ckpt.get(
+            "visual_backend",
+            cfg.get(
+                "visual_backend",
+                ckpt.get("preprocessing_config", {}).get("visual_backend", VISUAL_BACKEND_TIMM),
+            ),
+        )
+    )
     include_backbone = (not use_cache) and (modality in ("multimodal", "visual"))
     model = build_model(
         modality=modality,
         out_dim=int(cfg.get("out_dim", 256)),
         visual_model_name=str(cfg.get("visual_model_name", "efficientnet_b0")),
+        visual_backend=visual_backend,
         pretrained_visual=pretrained_visual if include_backbone else False,
         freeze_visual=True,
         dropout=float(cfg.get("dropout", 0.3)),
         include_visual_backbone=include_backbone,
+        ffpp_weights_path=ffpp_weights_path,
     )
     missing, unexpected = model.load_state_dict(ckpt["state_dict"], strict=False)
     bad_missing = [k for k in missing if not k.startswith("visual.")]
@@ -232,12 +245,25 @@ def evaluate_checkpoint(
     ffmpeg_bin: Optional[str] = None,
     model_name: Optional[str] = None,
     train_csv: Optional[Path] = None,
+    dataset_label: str = "exploratory_lavdf_test",
+    ffpp_weights_path: Optional[Path] = None,
 ) -> Dict[str, object]:
     """Run held-out video-level evaluation and save metrics, baseline, predictions, and plots."""
     dev = torch.device(device if device else ("cuda" if torch.cuda.is_available() else "cpu"))
     use_cache = cache_dir is not None
-    model, ckpt = load_checkpoint_for_eval(checkpoint_path, dev, use_cache=use_cache)
+    model, ckpt = load_checkpoint_for_eval(
+        checkpoint_path, dev, use_cache=use_cache, ffpp_weights_path=ffpp_weights_path
+    )
     modality = str(ckpt["modality"])
+    visual_backend = str(
+        ckpt.get(
+            "visual_backend",
+            ckpt["config"].get(
+                "visual_backend",
+                ckpt.get("preprocessing_config", {}).get("visual_backend", VISUAL_BACKEND_TIMM),
+            ),
+        )
+    )
     window_agg = str(ckpt.get("window_agg", ckpt["config"].get("window_agg", "mean")))
     label_name = model_name or modality
 
@@ -257,6 +283,15 @@ def evaluate_checkpoint(
 
     if use_cache:
         assert cache_dir is not None
+        meta_path = cache_dir / "cache_meta.json"
+        if meta_path.is_file():
+            cmeta = json.loads(meta_path.read_text(encoding="utf-8"))
+            cache_backend = cmeta.get("visual_backend", cmeta.get("config", {}).get("visual_backend", VISUAL_BACKEND_TIMM))
+            if modality in ("multimodal", "visual") and cache_backend != visual_backend:
+                raise ValueError(
+                    f"Evaluation cache mismatch: checkpoint expects {visual_backend!r}, "
+                    f"but cache {cache_dir} was built with {cache_backend!r}."
+                )
         test_ds = CachedMultimodalDataset(test_csv, cache_dir)
     else:
         from src.config import PreprocessingConfig
@@ -404,6 +439,14 @@ def evaluate_checkpoint(
     results = {
         "model_name": label_name,
         "modality": modality,
+        "visual_backend": visual_backend,
+        "visual_weights_id": ckpt.get("visual_weights_id", ckpt["config"].get("visual_weights_id")),
+        "dataset_label": dataset_label,
+        "evaluation_caveat": (
+            "Exploratory comparison on previously examined LAV-DF test split (not a fresh independent benchmark)."
+            if dataset_label == "exploratory_lavdf_test"
+            else f"Evaluated on dataset: {dataset_label}."
+        ),
         "window_agg": window_agg,
         "checkpoint_path": str(checkpoint_path.resolve()),
         "test_csv": str(test_csv.resolve()),
@@ -505,6 +548,103 @@ def compare_models(
     return df
 
 
+def compare_v1_and_v2(
+    v1_results_dir: Path,
+    v2_evaluations: List[Dict[str, object]],
+    output_dir: Path,
+    dataset_label: str = "exploratory_lavdf_test",
+) -> pd.DataFrame:
+    """Compare preserved V1 metrics JSONs side-by-side against V2 evaluation dicts."""
+    rows: List[Dict[str, object]] = []
+
+    for mod in ("visual", "audio", "multimodal"):
+        v1_path = v1_results_dir / f"{mod}_metrics.json"
+        if v1_path.is_file():
+            m = json.loads(v1_path.read_text(encoding="utf-8"))
+            b, c = m["binary"], m["category"]
+            rows.append(
+                {
+                    "version": "V1",
+                    "model_name": f"V1_{mod}",
+                    "modality": mod,
+                    "visual_backend": m.get("visual_backend", VISUAL_BACKEND_TIMM),
+                    "n_test": m["num_test_samples"],
+                    "binary_accuracy": b["accuracy"],
+                    "fake_recall": b["recall"],
+                    "binary_f1": b["f1"],
+                    "binary_macro_f1": b.get("macro_f1"),
+                    "binary_roc_auc": b["roc_auc"],
+                    "category_accuracy": c["accuracy"],
+                    "category_macro_f1": c["f1_macro"],
+                    "binary_cm": json.dumps(b["confusion_matrix"]),
+                }
+            )
+
+    for ev in v2_evaluations:
+        b, c = ev["binary"], ev["category"]  # type: ignore[index]
+        rows.append(
+            {
+                "version": "V2",
+                "model_name": f"V2_{ev['model_name']}",
+                "modality": ev["modality"],
+                "visual_backend": ev.get("visual_backend", "unknown"),
+                "n_test": ev["num_test_samples"],
+                "binary_accuracy": b["accuracy"],
+                "fake_recall": b["recall"],
+                "binary_f1": b["f1"],
+                "binary_macro_f1": b.get("macro_f1"),
+                "binary_roc_auc": b["roc_auc"],
+                "category_accuracy": c["accuracy"],
+                "category_macro_f1": c["f1_macro"],
+                "binary_cm": json.dumps(b["confusion_matrix"]),
+            }
+        )
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    df = pd.DataFrame(rows)
+    df.to_csv(output_dir / "v1_vs_v2_comparison.csv", index=False)
+    payload = {
+        "dataset_label": dataset_label,
+        "caveat": (
+            "Exploratory comparison on previously examined LAV-DF test split (n=15); "
+            "use a separate independent test set for final unbiased validation."
+            if dataset_label == "exploratory_lavdf_test"
+            else f"Comparison evaluated on {dataset_label}."
+        ),
+        "rows": rows,
+    }
+    (output_dir / "v1_vs_v2_comparison.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    # Plot V1 vs V2 multimodal + unimodal binary comparison
+    if rows:
+        metrics = [
+            ("binary_accuracy", "Binary Acc"),
+            ("fake_recall", "Fake Recall"),
+            ("binary_f1", "Binary F1"),
+            ("binary_macro_f1", "Binary Macro F1"),
+            ("binary_roc_auc", "Binary AUC"),
+            ("category_macro_f1", "4-Class Macro F1"),
+        ]
+        x = np.arange(len(metrics))
+        width = 0.8 / max(len(rows), 1)
+        fig, ax = plt.subplots(figsize=(11, 5.2))
+        for i, row in enumerate(rows):
+            vals = [float(row[k]) if row.get(k) is not None else 0.0 for k, _ in metrics]
+            ax.bar(x + (i - (len(rows) - 1) / 2.0) * width, vals, width, label=str(row["model_name"]))
+        ax.set_ylim(0.0, 1.08)
+        ax.set_xticks(x)
+        ax.set_xticklabels([label for _, label in metrics])
+        ax.set_ylabel("Score")
+        ax.set_title(f"V1 vs V2 Comparison ({dataset_label})")
+        ax.legend(ncol=2, fontsize=8)
+        ax.grid(axis="y", alpha=0.25)
+        fig.tight_layout()
+        fig.savefig(output_dir / "v1_vs_v2_comparison.png", dpi=150)
+        plt.close(fig)
+
+    return df
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate trained checkpoint(s) on held-out test split.")
     parser.add_argument("--test-csv", type=Path, default=DATA_DIR / "splits" / "test.csv")
@@ -515,6 +655,9 @@ def main() -> None:
     parser.add_argument("--visual-ckpt", type=Path, default=None)
     parser.add_argument("--audio-ckpt", type=Path, default=None)
     parser.add_argument("--multimodal-ckpt", type=Path, default=None)
+    parser.add_argument("--compare-v1-dir", type=Path, default=None, help="Preserved V1 results directory.")
+    parser.add_argument("--dataset-label", default="exploratory_lavdf_test")
+    parser.add_argument("--ffpp-weights-path", type=Path, default=None)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--device", default=None)
     parser.add_argument("--ffmpeg-bin", default=None)
@@ -545,10 +688,14 @@ def main() -> None:
             ffmpeg_bin=args.ffmpeg_bin,
             model_name=name,
             train_csv=args.train_csv,
+            dataset_label=args.dataset_label,
+            ffpp_weights_path=args.ffpp_weights_path,
         )
         evaluations.append(res)
         print(
             f"[{name}] bin_acc={res['binary']['accuracy']:.4f} "
+            f"fake_recall={res['binary']['recall']:.4f} "
+            f"bin_f1={res['binary']['f1']:.4f} "
             f"bin_macro_f1={res['binary']['macro_f1']:.4f} "
             f"bin_auc={res['binary']['roc_auc']} | "
             f"cat_acc={res['category']['accuracy']:.4f} "
@@ -560,7 +707,17 @@ def main() -> None:
         df = compare_models(evaluations, args.output_dir)
         print("\nComparison (with majority-class baseline) saved to:", args.output_dir / "model_comparison.csv")
         print(df.to_string(index=False))
+        if args.compare_v1_dir is not None and args.compare_v1_dir.is_dir():
+            v12_df = compare_v1_and_v2(
+                v1_results_dir=args.compare_v1_dir,
+                v2_evaluations=evaluations,
+                output_dir=args.output_dir,
+                dataset_label=args.dataset_label,
+            )
+            print("\nV1 vs V2 comparison saved to:", args.output_dir / "v1_vs_v2_comparison.csv")
+            print(v12_df.to_string(index=False))
         print("\nLimitations:")
+        print(" -", evaluations[0]["evaluation_caveat"])
         print(" -", evaluations[0]["small_sample_limitation"])
         print(" -", evaluations[0]["leakage_uncertainty"])
 

@@ -21,7 +21,11 @@ from src.config import (
     CATEGORY_DESCRIPTIONS,
     CATEGORY_ID_TO_NAME,
     CATEGORY_TO_BINARY,
+    FFPP_VISUAL_MEAN,
+    FFPP_VISUAL_STD,
     PreprocessingConfig,
+    VISUAL_BACKEND_FFPP,
+    VISUAL_BACKEND_TIMM,
 )
 from src.model import build_model
 from src.preprocessing import PreprocessedSample, preprocess_video_windows
@@ -83,6 +87,7 @@ class DeepfakePredictor:
         device: Optional[str] = None,
         pretrained_visual: bool = True,
         ffmpeg_bin: Optional[str] = None,
+        ffpp_weights_path: Optional[str | Path] = None,
     ) -> None:
         self.checkpoint_path = Path(checkpoint_path)
         if not self.checkpoint_path.is_file():
@@ -114,9 +119,27 @@ class DeepfakePredictor:
             raise ValueError(f"Unsupported checkpoint modality: {self.modality!r}.")
 
         self.run_config: Dict = dict(ckpt["config"])
+        self.format_version: str = str(ckpt.get("format_version", "1.0"))
         self.window_agg: str = str(ckpt.get("window_agg", self.run_config.get("window_agg", "mean")))
         self.preprocessing_config = PreprocessingConfig.from_dict(
             ckpt.get("preprocessing_config", self.run_config.get("preprocessing_config", {}))
+        )
+        self.visual_backend: str = str(
+            ckpt.get(
+                "visual_backend",
+                self.run_config.get("visual_backend", self.preprocessing_config.visual_backend),
+            )
+        )
+        self.preprocessing_config.visual_backend = self.visual_backend
+        if self.visual_backend == VISUAL_BACKEND_FFPP:
+            # Enforce exact FF++ C23 [0, 1] preprocessing even if an older config lacked mean/std
+            self.preprocessing_config.mean = FFPP_VISUAL_MEAN
+            self.preprocessing_config.std = FFPP_VISUAL_STD
+        self.visual_weights_id: str = str(
+            ckpt.get(
+                "visual_weights_id",
+                self.run_config.get("visual_weights_id", self.preprocessing_config.visual_weights_id),
+            )
         )
         self.best_epoch = ckpt.get("best_epoch")
 
@@ -125,11 +148,22 @@ class DeepfakePredictor:
             modality=self.modality,
             out_dim=int(self.run_config.get("out_dim", 256)),
             visual_model_name=self.preprocessing_config.timm_model_name,
+            visual_backend=self.visual_backend,
             pretrained_visual=pretrained_visual if need_visual_backbone else False,
             freeze_visual=True,
             dropout=float(self.run_config.get("dropout", 0.3)),
             include_visual_backbone=need_visual_backbone,
+            ffpp_weights_path=ffpp_weights_path,
         )
+
+        # Verify visual encoder SHA-256 matches training cache when recorded
+        expected_sha = ckpt.get("visual_weights_sha256") or self.run_config.get("visual_weights_sha256")
+        actual_sha = getattr(self.model, "visual_weights_sha256", None)
+        if expected_sha and actual_sha and expected_sha != actual_sha:
+            raise RuntimeError(
+                f"Visual encoder weight SHA-256 mismatch for {self.checkpoint_path}: "
+                f"trained with {expected_sha[:12]}, loaded {actual_sha[:12]}."
+            )
 
         missing, unexpected = self.model.load_state_dict(ckpt["state_dict"], strict=False)
         bad_missing = [k for k in missing if not k.startswith("visual.")]
