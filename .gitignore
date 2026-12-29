@@ -19,5 +19,6 @@ results/
 *.zip
 venv/
 .venv/
+venv_gpu/
 .env
 *.egg-info/

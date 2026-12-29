@@ -89,11 +89,28 @@ else:
             f"Loaded `{predictor.modality}` checkpoint (v`{predictor.format_version}`)\n\n"
             f"Visual backend: `{predictor.visual_backend}`\n\n"
             f"Norm mean/std: `{predictor.preprocessing_config.mean}` / `{predictor.preprocessing_config.std}`\n\n"
+            f"Saved val threshold: `{predictor.binary_threshold:.2f}`\n\n"
             f"Best epoch: `{predictor.best_epoch}` • Device: `{predictor.device}`"
         )
+        threshold_mode = st.sidebar.radio(
+            "Binary Threshold Mode",
+            options=[
+                f"Validation-selected ({predictor.binary_threshold:.2f})",
+                "Standard (0.50)",
+            ],
+            index=0,
+            help=(
+                "Compare predictions using either the standard 0.50 cutoff or the "
+                "checkpoint's validation-selected macro-F1 threshold. Evaluation files are never modified."
+            ),
+        )
+        active_threshold_override = 0.50 if threshold_mode.startswith("Standard") else predictor.binary_threshold
+        active_threshold_label = threshold_mode
     except Exception as exc:
         st.error(f"Invalid checkpoint rejected: {exc}")
         predictor = None
+        active_threshold_override = 0.50
+        active_threshold_label = "Standard (0.50)"
 
 uploaded = st.file_uploader(
     "Upload a video clip (MP4 / AVI / MOV / MKV / WEBM)",
@@ -114,13 +131,13 @@ if uploaded is not None:
             st.warning("Upload preview shown. Provide a valid trained checkpoint to run genuine inference.")
         elif st.button("Run Deepfake Detection", type="primary"):
             with st.spinner("Running synchronized preprocessing and model inference..."):
-                result = predictor.predict(tmp_path)
+                result = predictor.predict(tmp_path, threshold_override=active_threshold_override)
 
             st.divider()
             st.subheader("Prediction Results")
 
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Binary Verdict", result.binary_name)
+            m1.metric("Binary Verdict", result.binary_name, delta=active_threshold_label, delta_color="off")
             m2.metric("P(Fake)", f"{result.binary_probabilities['Fake'] * 100:.1f}%")
             m3.metric("Predicted Category", result.category_name)
             m4.metric("Processing Time", f"{result.processing_time_sec:.2f} s")
@@ -128,10 +145,20 @@ if uploaded is not None:
             st.caption(
                 f"Category description: **{result.category_description}** • "
                 f"Model modality: `{result.modality}` • "
-                f"Threshold: `{result.binary_threshold:.2f}` • "
+                f"Threshold mode: **{active_threshold_label}** (active=`{result.binary_threshold:.2f}`, saved val=`{predictor.binary_threshold:.2f}`) • "
                 f"Windows aggregated: `{result.num_windows}` (`{result.window_agg}` pooling) • "
                 f"Preview window: `{result.sample.window_start_sec:.2f}s – {result.sample.window_end_sec:.2f}s` "
                 f"(clip duration: `{result.sample.duration_sec:.2f}s`)"
+            )
+
+            # Show side-by-side comparison of both threshold verdicts clearly
+            p_fake_val = result.binary_probabilities["Fake"]
+            verdict_std = "Fake" if p_fake_val >= 0.50 else "Real"
+            verdict_val = "Fake" if p_fake_val >= predictor.binary_threshold else "Real"
+            st.info(
+                f"Threshold comparison — **Standard (0.50):** `{verdict_std}` | "
+                f"**Validation-selected ({predictor.binary_threshold:.2f}):** `{verdict_val}` "
+                f"(same raw `P(Fake) = {p_fake_val:.4f}`)"
             )
 
             if result.low_confidence_warning:

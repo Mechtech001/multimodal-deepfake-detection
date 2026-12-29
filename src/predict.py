@@ -187,7 +187,11 @@ class DeepfakePredictor:
         self.model.eval()
 
     @torch.no_grad()
-    def predict(self, video_path: str | Path) -> PredictionResult:
+    def predict(
+        self,
+        video_path: str | Path,
+        threshold_override: Optional[float] = None,
+    ) -> PredictionResult:
         t0 = time.time()
         video = preprocess_video_windows(
             video_path,
@@ -224,15 +228,16 @@ class DeepfakePredictor:
         probs_cat = torch.softmax(logits_cat, dim=1)[0].cpu().numpy()
 
         p_fake = float(probs_bin[1])
-        bin_label = 1 if p_fake >= self.binary_threshold else 0
+        active_threshold = float(self.binary_threshold if threshold_override is None else threshold_override)
+        bin_label = 1 if p_fake >= active_threshold else 0
         cat_label = int(np.argmax(probs_cat))
 
-        low_conf = max(float(probs_bin[0]), float(probs_bin[1])) < 0.65 or abs(p_fake - self.binary_threshold) < 0.12
+        low_conf = max(float(probs_bin[0]), float(probs_bin[1])) < 0.65 or abs(p_fake - active_threshold) < 0.12
         low_conf_warning = None
         if low_conf:
             low_conf_warning = (
                 f"Low-confidence binary prediction: P(Fake)={p_fake:.3f} is close to threshold "
-                f"{self.binary_threshold:.2f}. Treat this result cautiously."
+                f"{active_threshold:.2f}. Treat this result cautiously."
             )
             warnings.append(low_conf_warning)
 
@@ -277,7 +282,7 @@ class DeepfakePredictor:
             },
             heads_consistent=consistent,
             consistency_warning=consistency_warning,
-            binary_threshold=self.binary_threshold,
+            binary_threshold=active_threshold,
             low_confidence=low_conf,
             low_confidence_warning=low_conf_warning,
             modality=self.modality,
