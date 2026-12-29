@@ -44,6 +44,9 @@ class PredictionResult:
     category_probabilities: Dict[str, float]
     heads_consistent: bool
     consistency_warning: Optional[str]
+    binary_threshold: float
+    low_confidence: bool
+    low_confidence_warning: Optional[str]
     modality: str
     window_agg: str
     num_windows: int
@@ -64,6 +67,9 @@ class PredictionResult:
             "category_probabilities": self.category_probabilities,
             "heads_consistent": self.heads_consistent,
             "consistency_warning": self.consistency_warning,
+            "binary_threshold": round(self.binary_threshold, 4),
+            "low_confidence": self.low_confidence,
+            "low_confidence_warning": self.low_confidence_warning,
             "modality": self.modality,
             "window_agg": self.window_agg,
             "num_windows": self.num_windows,
@@ -120,6 +126,8 @@ class DeepfakePredictor:
 
         self.run_config: Dict = dict(ckpt["config"])
         self.format_version: str = str(ckpt.get("format_version", "1.0"))
+        self.binary_threshold: float = float(ckpt.get("binary_threshold", 0.5))
+        self.use_aux_heads: bool = bool(ckpt.get("use_aux_heads", self.run_config.get("use_aux_heads", False)))
         self.window_agg: str = str(ckpt.get("window_agg", self.run_config.get("window_agg", "mean")))
         self.preprocessing_config = PreprocessingConfig.from_dict(
             ckpt.get("preprocessing_config", self.run_config.get("preprocessing_config", {}))
@@ -154,6 +162,7 @@ class DeepfakePredictor:
             dropout=float(self.run_config.get("dropout", 0.3)),
             include_visual_backbone=need_visual_backbone,
             ffpp_weights_path=ffpp_weights_path,
+            use_aux_heads=self.use_aux_heads if self.modality == "multimodal" else False,
         )
 
         # Verify visual encoder SHA-256 matches training cache when recorded
@@ -166,8 +175,8 @@ class DeepfakePredictor:
             )
 
         missing, unexpected = self.model.load_state_dict(ckpt["state_dict"], strict=False)
-        bad_missing = [k for k in missing if not k.startswith("visual.")]
-        bad_unexpected = [k for k in unexpected if not k.startswith("visual.")]
+        bad_missing = [k for k in missing if not k.startswith(("visual.", "aux_"))]
+        bad_unexpected = [k for k in unexpected if not k.startswith(("visual.", "aux_"))]
         if bad_missing or bad_unexpected:
             raise ValueError(
                 f"Incompatible checkpoint weights in {self.checkpoint_path}: "
@@ -214,8 +223,18 @@ class DeepfakePredictor:
         probs_bin = torch.softmax(logits_bin, dim=1)[0].cpu().numpy()
         probs_cat = torch.softmax(logits_cat, dim=1)[0].cpu().numpy()
 
-        bin_label = int(np.argmax(probs_bin))
+        p_fake = float(probs_bin[1])
+        bin_label = 1 if p_fake >= self.binary_threshold else 0
         cat_label = int(np.argmax(probs_cat))
+
+        low_conf = max(float(probs_bin[0]), float(probs_bin[1])) < 0.65 or abs(p_fake - self.binary_threshold) < 0.12
+        low_conf_warning = None
+        if low_conf:
+            low_conf_warning = (
+                f"Low-confidence binary prediction: P(Fake)={p_fake:.3f} is close to threshold "
+                f"{self.binary_threshold:.2f}. Treat this result cautiously."
+            )
+            warnings.append(low_conf_warning)
 
         consistent = bin_label == CATEGORY_TO_BINARY[cat_label]
         consistency_warning = None
@@ -258,6 +277,9 @@ class DeepfakePredictor:
             },
             heads_consistent=consistent,
             consistency_warning=consistency_warning,
+            binary_threshold=self.binary_threshold,
+            low_confidence=low_conf,
+            low_confidence_warning=low_conf_warning,
             modality=self.modality,
             window_agg=self.window_agg,
             num_windows=video.num_windows,

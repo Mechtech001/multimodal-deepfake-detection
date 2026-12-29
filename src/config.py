@@ -24,6 +24,19 @@ V2_RESULTS_DIR = V2_OUTPUTS_DIR / "results"
 V2_AUDIO_DATA_DIR = DATA_DIR / "deepsafe_audio"
 V2_AUDIO_PRETRAIN_DIR = V2_OUTPUTS_DIR / "audio_pretrain"
 
+V3_OUTPUTS_DIR = REPO_ROOT / "outputs_v3"
+V3_CACHE_DIR = V3_OUTPUTS_DIR / "cache"
+V3_CHECKPOINTS_DIR = V3_OUTPUTS_DIR / "checkpoints"
+V3_RESULTS_DIR = V3_OUTPUTS_DIR / "results"
+V3_DATA_DIR = DATA_DIR / "v3_lavdf"
+V3_CANDIDATE_REPO = "HasiniSachintha/lav-df-ds"
+V3_TARGET_COUNTS: Dict[str, int] = {
+    "RVRA": 98,
+    "FVRA": 97,
+    "RVFA": 8,
+    "FVFA": 97,
+}
+
 # Visual encoder backends
 VISUAL_BACKEND_TIMM = "timm_imagenet"
 VISUAL_BACKEND_FFPP = "torchvision_ffpp_c23"
@@ -110,6 +123,10 @@ CATEGORY_DESCRIPTIONS: Dict[int, str] = {
     3: "Fake Video, Fake Audio",
 }
 CATEGORY_TO_BINARY: Dict[int, int] = {0: 0, 1: 1, 2: 1, 3: 1}
+# Auxiliary modality-specific supervision targets:
+# RVRA=(0,0), FVRA=(1,0), RVFA=(0,1), FVFA=(1,1)
+CATEGORY_TO_VISUAL_LABEL: Dict[int, int] = {0: 0, 1: 1, 2: 0, 3: 1}
+CATEGORY_TO_AUDIO_LABEL: Dict[int, int] = {0: 0, 1: 0, 2: 1, 3: 1}
 
 VIDEO_EXTENSIONS = (".mp4", ".avi", ".mov", ".mkv", ".webm")
 

@@ -788,6 +788,13 @@ def cache_from_manifest(
             failed.append({"sample_id": sample_id, "filepath": str(row["filepath"]), "error": str(exc)})
             print(f"  [WARN] Failed to preprocess {sample_id} ({row.get('relative_path', '')}): {exc}")
 
+        if idx == 50 and len(rows) > 50:
+            elapsed_50 = time.time() - t0
+            est_total = (elapsed_50 / 50.0) * len(rows)
+            print(
+                f"  [Benchmark] First 50 clips: {elapsed_50:.2f}s ({elapsed_50/50.0:.3f}s/clip) | "
+                f"Estimated total for {len(rows)} clips: {est_total:.1f}s (~{est_total/60.0:.2f} min)"
+            )
         if idx % 10 == 0 or idx == len(rows):
             print(
                 f"  Processed {idx}/{len(rows)} clips "

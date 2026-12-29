@@ -319,6 +319,7 @@ class MultimodalDetector(nn.Module):
         include_visual_backbone: bool = True,
         ffpp_weights_path: Optional[str | Path] = None,
         pretrained_audio_path: Optional[str | Path] = None,
+        use_aux_heads: bool = False,
     ) -> None:
         super().__init__()
         self.visual_dim = visual_dim
@@ -327,6 +328,7 @@ class MultimodalDetector(nn.Module):
         self.visual_model_name = visual_model_name
         self.visual_backend = visual_backend
         self.include_visual_backbone = include_visual_backbone
+        self.use_aux_heads = use_aux_heads
         self.visual_weights_sha256: Optional[str] = None
         self.pretrained_audio_sha256: Optional[str] = None
 
@@ -354,6 +356,13 @@ class MultimodalDetector(nn.Module):
         )
         self.fake_head = nn.Linear(out_dim, 2)      # 0=real, 1=fake
         self.category_head = nn.Linear(out_dim, 4)  # 0=RVRA, 1=FVRA, 2=RVFA, 3=FVFA
+        # Optional auxiliary modality-specific heads (V3): never alter the main fusion path
+        if use_aux_heads:
+            self.aux_visual_head: Optional[nn.Module] = nn.Linear(visual_dim, 2)
+            self.aux_audio_head: Optional[nn.Module] = nn.Linear(audio_dim, 2)
+        else:
+            self.aux_visual_head = None
+            self.aux_audio_head = None
 
     def freeze_visual_backbone(self) -> None:
         if self.visual is None:
@@ -422,6 +431,24 @@ class MultimodalDetector(nn.Module):
             "Expected (B, 1280), (B, W, 1280), (B, T, 3, H, W), (B, W, T, 3, H, W), or (B, 3, H, W)."
         )
 
+    def forward_with_aux(
+        self,
+        frames_or_feats: torch.Tensor,
+        spec: torch.Tensor,
+        window_mask: Optional[torch.Tensor] = None,
+        window_agg: str = "mean",
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Return (fake_logits, cat_logits, aux_visual_logits, aux_audio_logits)."""
+        v = self.encode_visual(frames_or_feats, window_mask=window_mask, window_agg=window_agg)
+        if spec.dim() == 5:
+            a = self.audio.encode_windows(spec, window_mask=window_mask, window_agg=window_agg)
+        else:
+            a = self.audio(spec)
+        z = self.fuse(torch.cat([v, a], dim=1))
+        aux_v = self.aux_visual_head(v) if self.aux_visual_head is not None else None
+        aux_a = self.aux_audio_head(a) if self.aux_audio_head is not None else None
+        return self.fake_head(z), self.category_head(z), aux_v, aux_a
+
     def forward(
         self,
         frames_or_feats: torch.Tensor,
@@ -429,13 +456,10 @@ class MultimodalDetector(nn.Module):
         window_mask: Optional[torch.Tensor] = None,
         window_agg: str = "mean",
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        v = self.encode_visual(frames_or_feats, window_mask=window_mask, window_agg=window_agg)
-        if spec.dim() == 5:
-            a = self.audio.encode_windows(spec, window_mask=window_mask, window_agg=window_agg)
-        else:
-            a = self.audio(spec)
-        z = self.fuse(torch.cat([v, a], dim=1))
-        return self.fake_head(z), self.category_head(z)
+        fake_logits, cat_logits, _, _ = self.forward_with_aux(
+            frames_or_feats, spec, window_mask=window_mask, window_agg=window_agg
+        )
+        return fake_logits, cat_logits
 
 
 class VisualOnlyDetector(nn.Module):
@@ -579,6 +603,7 @@ def build_model(
     include_visual_backbone: bool = True,
     ffpp_weights_path: Optional[str | Path] = None,
     pretrained_audio_path: Optional[str | Path] = None,
+    use_aux_heads: bool = False,
 ) -> nn.Module:
     """Factory for multimodal, visual-only, and audio-only detectors."""
     if modality == "multimodal":
@@ -592,6 +617,7 @@ def build_model(
             include_visual_backbone=include_visual_backbone,
             ffpp_weights_path=ffpp_weights_path,
             pretrained_audio_path=pretrained_audio_path,
+            use_aux_heads=use_aux_heads,
         )
     if modality == "visual":
         return VisualOnlyDetector(

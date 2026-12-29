@@ -20,6 +20,7 @@ import pandas as pd
 import torch
 from sklearn.metrics import (
     accuracy_score,
+    balanced_accuracy_score,
     classification_report,
     confusion_matrix,
     f1_score,
@@ -72,6 +73,7 @@ def load_checkpoint_for_eval(
         )
     )
     include_backbone = (not use_cache) and (modality in ("multimodal", "visual"))
+    use_aux_heads = bool(ckpt.get("use_aux_heads", cfg.get("use_aux_heads", False)))
     model = build_model(
         modality=modality,
         out_dim=int(cfg.get("out_dim", 256)),
@@ -82,10 +84,11 @@ def load_checkpoint_for_eval(
         dropout=float(cfg.get("dropout", 0.3)),
         include_visual_backbone=include_backbone,
         ffpp_weights_path=ffpp_weights_path,
+        use_aux_heads=use_aux_heads if modality == "multimodal" else False,
     )
     missing, unexpected = model.load_state_dict(ckpt["state_dict"], strict=False)
-    bad_missing = [k for k in missing if not k.startswith("visual.")]
-    bad_unexpected = [k for k in unexpected if not k.startswith("visual.")]
+    bad_missing = [k for k in missing if not k.startswith(("visual.", "aux_"))]
+    bad_unexpected = [k for k in unexpected if not k.startswith(("visual.", "aux_"))]
     if bad_missing or bad_unexpected:
         raise RuntimeError(
             f"State dict mismatch for {checkpoint_path}: missing={bad_missing}, unexpected={bad_unexpected}"
@@ -123,6 +126,7 @@ def compute_majority_baseline(
         "n_test": len(y_bin_test),
         "binary": {
             "accuracy": round(float(accuracy_score(y_bin_test, pred_bin)), 6),
+            "balanced_accuracy": round(float(balanced_accuracy_score(y_bin_test, pred_bin)), 6),
             "precision": round(float(precision_score(y_bin_test, pred_bin, zero_division=0)), 6),
             "recall": round(float(recall_score(y_bin_test, pred_bin, zero_division=0)), 6),
             "f1": round(float(f1_score(y_bin_test, pred_bin, zero_division=0)), 6),
@@ -131,9 +135,16 @@ def compute_majority_baseline(
         },
         "category": {
             "accuracy": round(float(accuracy_score(y_cat_test, pred_cat)), 6),
+            "balanced_accuracy": round(float(balanced_accuracy_score(y_cat_test, pred_cat)), 6),
             "f1_macro": round(float(f1_score(y_cat_test, pred_cat, average="macro", zero_division=0)), 6),
             "f1_weighted": round(float(f1_score(y_cat_test, pred_cat, average="weighted", zero_division=0)), 6),
             "roc_auc_macro_ovr": None,
+            "per_class": {
+                CATEGORY_ID_TO_NAME[i]: {
+                    "recall": float(recall_score([1 if y == i else 0 for y in y_cat_test], [1 if p == i else 0 for p in pred_cat], zero_division=0))
+                }
+                for i in range(4)
+            },
         },
         "head_consistency": {
             "inconsistency_rate": 0.0 if int(maj_bin) == CATEGORY_TO_BINARY[int(maj_cat)] else 1.0,
@@ -334,12 +345,26 @@ def evaluate_checkpoint(
             cat_probs_all.extend(probs_cat.cpu().tolist())
             has_audio_all.extend([bool(x) for x in batch["has_audio"].tolist()])  # type: ignore[attr-defined]
 
-    # Binary metrics
+    bin_threshold = float(ckpt.get("binary_threshold", 0.5))
+    y_bin_pred_tuned = [1 if p >= bin_threshold else 0 for p in y_bin_prob]
+
+    # Binary metrics (default argmax / 0.5 AND validation-tuned threshold)
     bin_acc = float(accuracy_score(y_bin_true, y_bin_pred))
+    bin_bal_acc = float(balanced_accuracy_score(y_bin_true, y_bin_pred))
     bin_prec = float(precision_score(y_bin_true, y_bin_pred, zero_division=0))
     bin_rec = float(recall_score(y_bin_true, y_bin_pred, zero_division=0))
     bin_f1 = float(f1_score(y_bin_true, y_bin_pred, zero_division=0))
     bin_macro_f1 = float(f1_score(y_bin_true, y_bin_pred, average="macro", zero_division=0))
+    bin_tuned = {
+        "threshold": round(bin_threshold, 4),
+        "accuracy": round(float(accuracy_score(y_bin_true, y_bin_pred_tuned)), 6),
+        "balanced_accuracy": round(float(balanced_accuracy_score(y_bin_true, y_bin_pred_tuned)), 6),
+        "precision": round(float(precision_score(y_bin_true, y_bin_pred_tuned, zero_division=0)), 6),
+        "recall": round(float(recall_score(y_bin_true, y_bin_pred_tuned, zero_division=0)), 6),
+        "f1": round(float(f1_score(y_bin_true, y_bin_pred_tuned, zero_division=0)), 6),
+        "macro_f1": round(float(f1_score(y_bin_true, y_bin_pred_tuned, average="macro", zero_division=0)), 6),
+        "confusion_matrix": confusion_matrix(y_bin_true, y_bin_pred_tuned, labels=[0, 1]).tolist(),
+    }
     if len(set(y_bin_true)) < 2:
         bin_auc: Optional[float] = None
         bin_auc_note = "Undefined: test split contains only one binary class."
@@ -350,6 +375,7 @@ def evaluate_checkpoint(
 
     # 4-class metrics
     cat_acc = float(accuracy_score(y_cat_true, y_cat_pred))
+    cat_bal_acc = float(balanced_accuracy_score(y_cat_true, y_cat_pred))
     cat_prec_macro = float(precision_score(y_cat_true, y_cat_pred, average="macro", zero_division=0))
     cat_rec_macro = float(recall_score(y_cat_true, y_cat_pred, average="macro", zero_division=0))
     cat_f1_macro = float(f1_score(y_cat_true, y_cat_pred, average="macro", zero_division=0))
@@ -436,11 +462,24 @@ def evaluate_checkpoint(
     )
     leakage_note = _detect_leakage_uncertainty(test_df, test_csv)
 
+    rvfa_stats = dict(report_dict["RVFA"])
+    rvfa_support = int(rvfa_stats.get("support", 0))
+    rvfa_report = {
+        "metrics": rvfa_stats,
+        "support_test": rvfa_support,
+        "underrepresented_warning": (
+            f"EXTREMELY UNDERREPRESENTED: only n={rvfa_support} RVFA clip(s) in this test split "
+            "(8 total across the entire 300-video dataset). Do not claim robust four-category "
+            "generalization for RVFA based on these clips."
+        ),
+    }
+
     results = {
         "model_name": label_name,
         "modality": modality,
         "visual_backend": visual_backend,
         "visual_weights_id": ckpt.get("visual_weights_id", ckpt["config"].get("visual_weights_id")),
+        "use_aux_heads": bool(ckpt.get("use_aux_heads", False)),
         "dataset_label": dataset_label,
         "evaluation_caveat": (
             "Exploratory comparison on previously examined LAV-DF test split (not a fresh independent benchmark)."
@@ -454,6 +493,7 @@ def evaluate_checkpoint(
         "samples_without_audio": sum(1 for a in has_audio_all if not a),
         "binary": {
             "accuracy": round(bin_acc, 6),
+            "balanced_accuracy": round(bin_bal_acc, 6),
             "precision": round(bin_prec, 6),
             "recall": round(bin_rec, 6),
             "f1": round(bin_f1, 6),
@@ -461,9 +501,11 @@ def evaluate_checkpoint(
             "roc_auc": round(bin_auc, 6) if bin_auc is not None else None,
             "roc_auc_note": bin_auc_note,
             "confusion_matrix": bin_cm.tolist(),
+            "val_tuned_threshold_metrics": bin_tuned,
         },
         "category": {
             "accuracy": round(cat_acc, 6),
+            "balanced_accuracy": round(cat_bal_acc, 6),
             "precision_macro": round(cat_prec_macro, 6),
             "recall_macro": round(cat_rec_macro, 6),
             "f1_macro": round(cat_f1_macro, 6),
@@ -473,6 +515,7 @@ def evaluate_checkpoint(
             "confusion_matrix": cat_cm.tolist(),
             "per_class": {CATEGORY_ID_TO_NAME[i]: report_dict[CATEGORY_ID_TO_NAME[i]] for i in range(4)},
         },
+        "rvfa_report": rvfa_report,
         "majority_baseline": majority_baseline,
         "head_consistency": {
             "consistent_count": len(sample_ids) - len(inconsistent_indices),
@@ -504,15 +547,21 @@ def compare_models(
                 "modality": "baseline",
                 "n_test": mb["n_test"],           # type: ignore[index]
                 "binary_accuracy": mb_b["accuracy"],
+                "binary_balanced_accuracy": mb_b.get("balanced_accuracy"),
                 "binary_precision": mb_b["precision"],
                 "binary_recall": mb_b["recall"],
                 "binary_f1": mb_b["f1"],
                 "binary_macro_f1": mb_b["macro_f1"],
                 "binary_roc_auc": mb_b["roc_auc"],
                 "category_accuracy": mb_c["accuracy"],
+                "category_balanced_accuracy": mb_c.get("balanced_accuracy"),
                 "category_macro_f1": mb_c["f1_macro"],
                 "category_weighted_f1": mb_c["f1_weighted"],
                 "category_roc_auc_ovr": mb_c["roc_auc_macro_ovr"],
+                "recall_RVRA": mb_c.get("per_class", {}).get("RVRA", {}).get("recall"),
+                "recall_FVRA": mb_c.get("per_class", {}).get("FVRA", {}).get("recall"),
+                "recall_RVFA": mb_c.get("per_class", {}).get("RVFA", {}).get("recall"),
+                "recall_FVFA": mb_c.get("per_class", {}).get("FVFA", {}).get("recall"),
                 "head_inconsistency_rate": mb["head_consistency"]["inconsistency_rate"],  # type: ignore[index]
             }
         )
@@ -521,21 +570,28 @@ def compare_models(
         b = ev["binary"]     # type: ignore[index]
         c = ev["category"]   # type: ignore[index]
         hc = ev["head_consistency"]  # type: ignore[index]
+        pc = c.get("per_class", {})
         rows.append(
             {
                 "model_name": ev["model_name"],
                 "modality": ev["modality"],
                 "n_test": ev["num_test_samples"],
                 "binary_accuracy": b["accuracy"],
+                "binary_balanced_accuracy": b.get("balanced_accuracy"),
                 "binary_precision": b["precision"],
                 "binary_recall": b["recall"],
                 "binary_f1": b["f1"],
                 "binary_macro_f1": b["macro_f1"],
                 "binary_roc_auc": b["roc_auc"],
                 "category_accuracy": c["accuracy"],
+                "category_balanced_accuracy": c.get("balanced_accuracy"),
                 "category_macro_f1": c["f1_macro"],
                 "category_weighted_f1": c["f1_weighted"],
                 "category_roc_auc_ovr": c["roc_auc_macro_ovr"],
+                "recall_RVRA": round(float(pc["RVRA"]["recall"]), 6) if "RVRA" in pc else None,
+                "recall_FVRA": round(float(pc["FVRA"]["recall"]), 6) if "FVRA" in pc else None,
+                "recall_RVFA": round(float(pc["RVFA"]["recall"]), 6) if "RVFA" in pc else None,
+                "recall_FVFA": round(float(pc["FVFA"]["recall"]), 6) if "FVFA" in pc else None,
                 "head_inconsistency_rate": hc["inconsistency_rate"],
             }
         )
@@ -720,6 +776,7 @@ def main() -> None:
         print(" -", evaluations[0]["evaluation_caveat"])
         print(" -", evaluations[0]["small_sample_limitation"])
         print(" -", evaluations[0]["leakage_uncertainty"])
+        print(" -", evaluations[0]["rvfa_report"]["underrepresented_warning"])
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from src.config import CHECKPOINTS_DIR, V1_BACKUP_DIR, V2_CHECKPOINTS_DIR
+from src.config import CHECKPOINTS_DIR, V1_BACKUP_DIR, V2_CHECKPOINTS_DIR, V3_CHECKPOINTS_DIR
 from src.predict import DeepfakePredictor
 
 st.set_page_config(
@@ -22,14 +22,14 @@ st.set_page_config(
 
 st.title("Multimodal Deepfake Detection (Audio + Video)")
 st.caption(
-    "IIIT Ranchi Minor Project • EfficientNet-B0 (V1 ImageNet / V2 FF++ C23) + 3-Block Log-Mel CNN • "
+    "IIIT Ranchi Minor Project • EfficientNet-B0 (V1 ImageNet / V2–V3 FF++ C23) + 3-Block Log-Mel CNN • "
     "Dual Heads: Real/Fake & Modality Category (RVRA / FVRA / RVFA / FVFA)"
 )
 
 
 def _discover_checkpoints() -> List[str]:
     found: List[Path] = []
-    for root in (V2_CHECKPOINTS_DIR, CHECKPOINTS_DIR, V1_BACKUP_DIR / "checkpoints"):
+    for root in (V3_CHECKPOINTS_DIR, V2_CHECKPOINTS_DIR, CHECKPOINTS_DIR, V1_BACKUP_DIR / "checkpoints"):
         if root.is_dir():
             found.extend(sorted(root.rglob("*.pt")))
     return [str(p) for p in found]
@@ -128,16 +128,20 @@ if uploaded is not None:
             st.caption(
                 f"Category description: **{result.category_description}** • "
                 f"Model modality: `{result.modality}` • "
+                f"Threshold: `{result.binary_threshold:.2f}` • "
                 f"Windows aggregated: `{result.num_windows}` (`{result.window_agg}` pooling) • "
                 f"Preview window: `{result.sample.window_start_sec:.2f}s – {result.sample.window_end_sec:.2f}s` "
                 f"(clip duration: `{result.sample.duration_sec:.2f}s`)"
             )
 
+            if result.low_confidence_warning:
+                st.warning(result.low_confidence_warning)
+
             if result.consistency_warning:
                 st.warning(result.consistency_warning)
 
             for w in result.warnings:
-                if w != result.consistency_warning:
+                if w not in (result.consistency_warning, result.low_confidence_warning):
                     st.warning(w)
 
             c1, c2 = st.columns(2)
